@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Магазин. Заплати за покупку</title>
+<style>
+  body{margin:0;font-family:Arial,sans-serif;background:#0b1a2b;overflow:hidden}
+  #wrap{position:relative;width:100vw;height:100vh}
+  video{display:none}
+  canvas{position:absolute;top:0;left:0;width:100%;height:100%}
+  #status{position:absolute;top:8px;left:8px;z-index:30;background:rgba(0,0,0,.55);
+    color:#9fe;padding:6px 12px;border-radius:8px;font-size:16px}
+  #startBtn{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);z-index:40;
+    font-size:32px;padding:22px 46px;border:none;border-radius:18px;background:#27ae60;
+    color:#fff;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.4)}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <video id="video" playsinline></video>
+  <canvas id="canvas"></canvas>
+  <div id="status">Нажми «Начать»</div>
+  <button id="startBtn">▶ Начать</button>
+</div>
+
+<script type="module">
+import { FilesetResolver, HandLandmarker }
+  from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const video=document.getElementById('video');
+const canvas=document.getElementById('canvas');
+const ctx=canvas.getContext('2d');
+const statusEl=document.getElementById('status');
+const startBtn=document.getElementById('startBtn');
+
+const COIN_R=70;
+const GRAB_DIST=85;
+const DARKNESS=0.82;
+
+// цена товара = номинал монеты (одна монета = оплата)
+const PRODUCTS=[
+  {name:'apple',  price:2},
+  {name:'banana', price:3},
+  {name:'tomato', price:1},
+  {name:'bread',  price:5},
+];
+
+let fingerX=-100,fingerY=-100, held=null;
+let landmarker=null, running=false;
+let coins=[], wallet, product, paid=0, prodIndex=0;
+let smiley=null, smileyUntil=0;
+
+function resize(){
+  canvas.width=innerWidth;canvas.height=innerHeight;
+  wallet={x:canvas.width*0.80, y:canvas.height*0.50,
+          w:canvas.width*0.26, h:canvas.height*0.30};
+  layoutCoins();
+}
+addEventListener('resize',resize);
+
+function layoutCoins(){
+  // показываем монеты разных номиналов; нужная (= цене) среди них
+  coins=[];
+  const vals=[1,2,3,5];
+  const total=vals.length;
+  const startX=COIN_R+40;
+  const gap=(canvas.width*0.55 - 2*COIN_R)/(total-1);
+  const y=canvas.height-COIN_R-40;
+  for(let i=0;i<total;i++){
+    coins.push({homeX:startX+gap*i, homeY:y, x:startX+gap*i, y:y, val:vals[i], used:false});
+  }
+}
+
+function newProduct(){
+  product=PRODUCTS[prodIndex%PRODUCTS.length];
+  prodIndex++;
+  paid=0;
+  for(const c of coins){c.used=false; c.x=c.homeX; c.y=c.homeY;}
+}
+
+/* ---------- красивые продукты ---------- */
+function drawProduct(name,cx,cy,s){
+  ctx.save(); ctx.lineWidth=5; ctx.lineJoin='round';
+  // мягкая тень снизу
+  ctx.save(); ctx.globalAlpha=.25; ctx.fillStyle='#000';
+  ctx.beginPath(); ctx.ellipse(cx,cy+s*0.55,s*0.5,s*0.12,0,0,Math.PI*2); ctx.fill(); ctx.restore();
+
+  if(name==='apple'){
+    let g=ctx.createRadialGradient(cx-s*0.15,cy-s*0.15,s*0.1,cx,cy,s*0.55);
+    g.addColorStop(0,'#ff7a6b'); g.addColorStop(1,'#c0392b');
+    ctx.fillStyle=g;
+    ctx.beginPath();
+    ctx.arc(cx-s*0.2,cy+s*0.05,s*0.4,0,Math.PI*2);
+    ctx.arc(cx+s*0.2,cy+s*0.05,s*0.4,0,Math.PI*2);
+    ctx.arc(cx,cy+s*0.1,s*0.42,0,Math.PI*2); ctx.fill();
+    ctx.strokeStyle='#6e3b1e'; ctx.lineWidth=6;
+    ctx.beginPath(); ctx.moveTo(cx,cy-s*0.35); ctx.quadraticCurveTo(cx+s*0.05,cy-s*0.6,cx,cy-s*0.65); ctx.stroke();
+    ctx.fillStyle='#27ae60';
+    ctx.beginPath(); ctx.ellipse(cx+s*0.2,cy-s*0.55,s*0.18,s*0.09,-0.6,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle='rgba(255,255,255,.5)';
+    ctx.beginPath(); ctx.ellipse(cx-s*0.2,cy-s*0.1,s*0.1,s*0.16,-0.5,0,Math.PI*2); ctx.fill();
+
+  } else if(name==='banana'){
+    let g=ctx.createLinearGradient(cx,cy-s*0.4,cx,cy+s*0.4);
+    g.addColorStop(0,'#ffe066'); g.addColorStop(1,'#f4c20d');
+    ctx.fillStyle=g; ctx.strokeStyle='#b8860b';
+    ctx.beginPath();
+    ctx.moveTo(cx-s*0.55,cy-s*0.25);
+    ctx.quadraticCurveTo(cx-s*0.1,cy+s*0.55, cx+s*0.6,cy+s*0.05);
+    ctx.quadraticCurveTo(cx+s*0.2,cy+s*0.3, cx-s*0.4,cy-s*0.05);
+    ctx.quadraticCurveTo(cx-s*0.5,cy-s*0.1, cx-s*0.55,cy-s*0.25);
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.fillStyle='#5e4b1e';
+    ctx.beginPath(); ctx.arc(cx-s*0.55,cy-s*0.25,s*0.06,0,Math.PI*2); ctx.fill();
+
+  } else if(name==='tomato'){
+    let g=ctx.createRadialGradient(cx-s*0.15,cy-s*0.1,s*0.1,cx,cy,s*0.5);
+    g.addColorStop(0,'#ff6b5e'); g.addColorStop(1,'#d33');
+    ctx.fillStyle=g;
+    ctx.beginPath(); ctx.ellipse(cx,cy+s*0.05,s*0.5,s*0.44,0,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle='#2ecc71';
+    for(let i=0;i<5;i++){
+      const a=-Math.PI/2 + i*(2*Math.PI/5);
+      ctx.beginPath();
+      ctx.moveTo(cx,cy-s*0.38);
+      ctx.lineTo(cx+Math.cos(a)*s*0.22, cy-s*0.38+Math.sin(a)*s*0.18);
+      ctx.lineTo(cx+Math.cos(a+0.5)*s*0.1, cy-s*0.3);
+      ctx.closePath(); ctx.fill();
+    }
+    ctx.fillStyle='rgba(255,255,255,.45)';
+    ctx.beginPath(); ctx.ellipse(cx-s*0.18,cy-s*0.05,s*0.1,s*0.14,-0.4,0,Math.PI*2); ctx.fill();
+
+  } else if(name==='bread'){
+    let g=ctx.createLinearGradient(cx,cy-s*0.4,cx,cy+s*0.4);
+    g.addColorStop(0,'#e8b85f'); g.addColorStop(1,'#c98a35');
+    ctx.fillStyle=g; ctx.strokeStyle='#9a6a25';
+    ctx.beginPath();
+    ctx.moveTo(cx-s*0.58,cy+s*0.32);
+    ctx.quadraticCurveTo(cx-s*0.64,cy-s*0.45, cx,cy-s*0.5);
+    ctx.quadraticCurveTo(cx+s*0.64,cy-s*0.45, cx+s*0.58,cy+s*0.32);
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.strokeStyle='#9a6a25'; ctx.lineWidth=4;
+    for(let i=-1;i<=1;i++){
+      ctx.beginPath();
+      ctx.moveTo(cx+i*s*0.28,cy-s*0.32);
+      ctx.quadraticCurveTo(cx+i*s*0.28+s*0.06,cy-s*0.05, cx+i*s*0.28,cy+s*0.18);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+function drawWallet(b){
+  ctx.save();
+  const x=b.x-b.w/2, y=b.y-b.h/2;
+  ctx.save(); ctx.globalAlpha=.3; ctx.fillStyle='#000';
+  ctx.beginPath(); ctx.ellipse(b.x,y+b.h+10,b.w*0.5,12,0,0,Math.PI*2); ctx.fill(); ctx.restore();
+  let g=ctx.createLinearGradient(x,y,x,y+b.h);
+  g.addColorStop(0,'#a06a44'); g.addColorStop(1,'#7a4f30');
+  ctx.fillStyle=g; ctx.strokeStyle='#5e3a22'; ctx.lineWidth=6;
+  roundRect(x,y,b.w,b.h,22); ctx.fill(); ctx.stroke();
+  ctx.fillStyle='#8e5b3a';
+  roundRect(x,y,b.w,b.h*0.4,22); ctx.fill(); ctx.stroke();
+  ctx.fillStyle='#f1c40f';
+  ctx.beginPath(); ctx.arc(b.x,y+b.h*0.4,b.w*0.06,0,Math.PI*2); ctx.fill(); ctx.stroke();
+  ctx.strokeStyle='#5e3a22'; ctx.setLineDash([8,6]); ctx.lineWidth=2;
+  roundRect(x+12,y+12,b.w-24,b.h-24,14); ctx.stroke(); ctx.setLineDash([]);
+  ctx.fillStyle='#fff'; ctx.font='bold '+(b.h*0.18)+'px Arial';
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.fillText('Кошелёк', b.x, y+b.h*0.72);
+  ctx.restore();
+}
+
+function roundRect(x,y,w,h,r){
+  ctx.beginPath();
+  ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r);
+  ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r);
+  ctx.arcTo(x,y,x+w,y,r); ctx.closePath();
+}
+
+function drawCoin(c){
+  let g=ctx.createRadialGradient(c.x-COIN_R*0.3,c.y-COIN_R*0.3,COIN_R*0.2,c.x,c.y,COIN_R);
+  g.addColorStop(0,'#ffe680'); g.addColorStop(1,'#e0a800');
+  ctx.beginPath(); ctx.arc(c.x,c.y,COIN_R,0,Math.PI*2);
+  ctx.fillStyle=g; ctx.fill();
+  ctx.lineWidth=5; ctx.strokeStyle='#c9a000'; ctx.stroke();
+  ctx.beginPath(); ctx.arc(c.x,c.y,COIN_R*0.78,0,Math.PI*2);
+  ctx.strokeStyle='#e0b200'; ctx.lineWidth=3; ctx.stroke();
+  ctx.fillStyle='#7a5a00'; ctx.font='bold '+(COIN_R*0.85)+'px Arial';
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.fillText(c.val, c.x, c.y);
+}
+
+function drawSmiley(type){
+  const cx=canvas.width/2, cy=canvas.height/2, R=Math.min(canvas.width,canvas.height)*0.32;
+  ctx.save();
+  ctx.fillStyle=type==='happy'?'#2ecc71':'#e74c3c';
+  ctx.beginPath(); ctx.arc(cx,cy,R,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle='#fff';
+  ctx.beginPath(); ctx.arc(cx-R*0.35,cy-R*0.2,R*0.12,0,Math.PI*2);
+  ctx.arc(cx+R*0.35,cy-R*0.2,R*0.12,0,Math.PI*2); ctx.fill();
+  ctx.strokeStyle='#fff'; ctx.lineWidth=R*0.1; ctx.lineCap='round';
+  ctx.beginPath();
+  if(type==='happy') ctx.arc(cx,cy+R*0.05,R*0.45,0.15*Math.PI,0.85*Math.PI);
+  else ctx.arc(cx,cy+R*0.5,R*0.45,1.15*Math.PI,1.85*Math.PI);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function draw(){
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  ctx.save();ctx.translate(canvas.width,0);ctx.scale(-1,1);
+  ctx.drawImage(video,0,0,canvas.width,canvas.height);ctx.restore();
+  ctx.fillStyle=`rgba(0,0,0,${DARKNESS})`;
+  ctx.fillRect(0,0,canvas.width,canvas.height);
+
+  if(!product){requestAnimationFrame(draw);return;}
+
+  if(smiley && performance.now()<smileyUntil){
+    drawSmiley(smiley); requestAnimationFrame(draw); return;
+  }
+
+  const cardX=canvas.width*0.05, cardY=canvas.height*0.10, cardW=canvas.width*0.30, cardH=canvas.height*0.42;
+  ctx.fillStyle='rgba(255,255,255,.95)';
+  ctx.strokeStyle='#27ae60'; ctx.lineWidth=6;
+  roundRect(cardX,cardY,cardW,cardH,24); ctx.fill(); ctx.stroke();
+  drawProduct(product.name, cardX+cardW/2, cardY+cardH*0.40, Math.min(cardW,cardH)*0.55);
+  ctx.fillStyle='#e74c3c'; ctx.textAlign='center';
+  ctx.font='bold '+(cardH*0.20)+'px Arial';
+  ctx.fillText(product.price+' р', cardX+cardW/2, cardY+cardH*0.92);
+
+  drawWallet(wallet);
+  for(const c of coins){ if(!c.used) drawCoin(c); }
+
+  if(fingerX>0){
+    ctx.beginPath();ctx.arc(fingerX,fingerY,22,0,Math.PI*2);
+    ctx.fillStyle=held?'rgba(241,196,15,.95)':'rgba(231,76,60,.85)';
+    ctx.fill();ctx.lineWidth=4;ctx.strokeStyle='#fff';ctx.stroke();
+  }
+  requestAnimationFrame(draw);
+}
+
+function inWallet(x,y){
+  return x>wallet.x-wallet.w/2 && x<wallet.x+wallet.w/2 &&
+         y>wallet.y-wallet.h/2 && y<wallet.y+wallet.h/2;
+}
+function showSmiley(t){ smiley=t; smileyUntil=performance.now()+2000; }
+
+function updateGame(){
+  if(!running||!product)return;
+  if(smiley && performance.now()<smileyUntil) return;
+  if(held){
+    held.x=fingerX;held.y=fingerY;
+    if(inWallet(fingerX,fingerY)){
+      const v=held.val; held.used=true; held=null;
+      // правильная монета = цене
+      if(v===product.price){ showSmiley('happy'); setTimeout(newProduct,2000); }
+      else { showSmiley('sad'); setTimeout(()=>{ // вернуть товар, дать попробовать снова
+              paid=0; for(const c of coins){c.used=false;c.x=c.homeX;c.y=c.homeY;} },2000); }
+    }
+  }else{
+    for(const c of coins){
+      if(c.used)continue;
+      if(Math.hypot(c.x-fingerX,c.y-fingerY)<GRAB_DIST){held=c;break;}
+    }
+  }
+}
+
+async function init(){
+  statusEl.textContent='Загрузка модели…';
+  const vision=await FilesetResolver.forVisionTasks(
+    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+  landmarker=await HandLandmarker.createFromOptions(vision,{
+    baseOptions:{modelAssetPath:
+      "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"},
+    runningMode:"VIDEO",numHands:1});
+  statusEl.textContent='Включаю камеру…';
+  const stream=await navigator.mediaDevices.getUserMedia({video:{width:640,height:480}});
+  video.srcObject=stream;await video.play();
+  statusEl.textContent='Покажи руку ✋';
+  resize(); newProduct(); running=true; loop();
+}
+
+function loop(){
+  if(landmarker&&video.readyState>=2){
+    const res=landmarker.detectForVideo(video,performance.now());
+    if(res.landmarks&&res.landmarks.length>0){
+      const tip=res.landmarks[0][8];
+      fingerX=(1-tip.x)*canvas.width;
+      fingerY=tip.y*canvas.height;
+      statusEl.textContent='Рука найдена ✋';
+    }else{
+      fingerX=-100;fingerY=-100;
+      statusEl.textContent='Руку не вижу — покажи ладонь';
+    }
+    updateGame();
+  }
+  requestAnimationFrame(loop);
+}
+
+startBtn.onclick=()=>{
+  startBtn.style.display='none';
+  init().catch(e=>{statusEl.textContent='Ошибка: '+e.message;});
+};
+resize(); draw();
+</script>
+</body>
+</html>
